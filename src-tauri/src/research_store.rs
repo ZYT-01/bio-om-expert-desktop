@@ -140,6 +140,29 @@ fn read_meta(path: &Path) -> Option<ResearchMeta> {
     serde_json::from_str::<ResearchMeta>(&data).ok()
 }
 
+/// 报告摘要注入：超出上限截断为「开头 + 中略 + 要点（尾部）」，
+/// 避免 N 篇批量产出重复支付全文 token 成本（v1.4 T4，默认上限 8000 字符）。
+pub fn report_summary(content: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.len() <= max_chars {
+        return content.to_string();
+    }
+    // 上限过小时不做中略拆分，仅截头部，保证不越界
+    if max_chars < 200 {
+        return chars[..max_chars].iter().collect();
+    }
+    let head_len = max_chars * 8 / 10;
+    let tail_len = max_chars - head_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!(
+        "{}\n\n…（报告过长，中略 {} 字符）…\n\n{}",
+        head,
+        chars.len() - max_chars,
+        tail
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +269,30 @@ mod tests {
         let store = ResearchStore::new(&root);
         assert!(store.write_report("research-不存在", "x").is_err());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn summary_short_content_unchanged() {
+        let content = "# 短报告\n只有几行。";
+        assert_eq!(report_summary(content, 8000), content);
+    }
+
+    #[test]
+    fn summary_long_content_truncated_head_and_tail() {
+        let content: String = (0..10000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let summary = report_summary(&content, 8000);
+        assert!(summary.contains("中略"));
+        assert!(summary.starts_with(&content[..100]));
+        assert!(summary.ends_with(&content[9900..]));
+        // 正文部分（去标记）不超过上限
+        let body = summary.split("…（报告过长，中略").next().unwrap();
+        assert!(body.chars().count() <= 8000);
+    }
+
+    #[test]
+    fn summary_tiny_limit_no_panic() {
+        let content: String = (0..1000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let summary = report_summary(&content, 10);
+        assert_eq!(summary.chars().count(), 10);
     }
 }

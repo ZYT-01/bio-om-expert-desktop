@@ -714,6 +714,76 @@ async fn run_pipeline(
     Ok(format!("编排完成，共 {} 步 → {}", steps.len(), output_dir_ret))
 }
 
+// ── 研究复用（v1.4 T4：research_id 契约）──
+
+/// 报告摘要注入上限（字符），超出截断为开头 + 要点
+const REPORT_SUMMARY_MAX_CHARS: usize = 8000;
+
+/// research_id 格式校验（防路径穿越）：research- 前缀 + 小写字母/数字/连字符
+fn is_valid_research_id(id: &str) -> bool {
+    id.len() > "research-".len()
+        && id.starts_with("research-")
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// 构造「基于缓存研究重新生成」的执行步骤：只含 content-writing，
+/// prompt 注入研究报告路径与摘要。有研究引用 → 跳过研究阶段（不会产生 research 步骤事件）。
+/// 契约落点在运行器构造的 prompt，不改 skills/*.md。
+fn build_reuse_steps(
+    input: &str,
+    writing: &SkillManifest,
+    report_path: &str,
+    summary: &str,
+) -> Vec<ExecutionStep> {
+    let prompt = format!(
+        "你正在执行 Bio-OM Expert 的「{}」技能。\n技能描述：{}\n预期产出：{}\n\n\
+         任务：基于用户需求「{}」执行该技能，将输出文件保存到指定目录。\n\n\
+         ## 研究报告\n路径：{}\n\n{}",
+        writing.display, writing.description, writing.produces, input, report_path, summary
+    );
+    vec![ExecutionStep {
+        skill: writing.name.clone(),
+        display: writing.display.clone(),
+        description: writing.description.clone(),
+        produces: writing.produces.clone(),
+        prompt,
+    }]
+}
+
+/// 基于已有研究直接生成内容（绕过 orchestrator 的意图识别与研究阶段）。
+#[tauri::command]
+async fn run_with_research(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: String,
+    research_id: String,
+) -> Result<String, String> {
+    if !is_valid_research_id(&research_id) {
+        return Err(format!("research_id 格式非法: {research_id}"));
+    }
+    let store = research_store::ResearchStore::new(&history_dir());
+    let report = store
+        .read_report(&research_id)
+        .ok_or_else(|| format!("研究记录不存在或报告缺失: {research_id}"))?;
+    let summary = research_store::report_summary(&report, REPORT_SUMMARY_MAX_CHARS);
+
+    let (manifests, _) = load_manifests(&app);
+    let writing = manifests
+        .iter()
+        .find(|m| m.name == "content-writing")
+        .cloned()
+        .ok_or_else(|| "content-writing 技能清单缺失".to_string())?;
+
+    let report_path = store.root().join(&research_id).join("report.md");
+    let steps = build_reuse_steps(
+        &input,
+        &writing,
+        &report_path.to_string_lossy(),
+        &summary,
+    );
+    run_pipeline(app, state, input, steps).await
+}
+
 #[tauri::command]
 async fn revise_output(
     app: AppHandle,
@@ -1135,10 +1205,63 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             check_prerequisites,
-            orchestrate, run_pipeline, revise_output, read_output_file, list_output_files,
+            orchestrate, run_pipeline, run_with_research, revise_output, read_output_file, list_output_files,
             open_output_folder, open_url, cancel_skill, get_history, get_history_detail, delete_history,
             check_path_exists, scan_dashboard, get_base_output_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn writing_manifest() -> SkillManifest {
+        SkillManifest {
+            name: "content-writing".to_string(),
+            display: "文案撰写与视频脚本".to_string(),
+            description: "基于研究报告撰写公众号推文、视频脚本、口播稿、互动设计".to_string(),
+            trigger_patterns: vec![],
+            cli_invoke: String::new(),
+            estimated_time: "5 分钟".to_string(),
+            depends_on: vec![],
+            required_args: vec![],
+            produces: "推文草稿 + 视频脚本".to_string(),
+            output_pattern: String::new(),
+        }
+    }
+
+    #[test]
+    fn valid_research_id_accepted() {
+        assert!(is_valid_research_id("research-20260831-150000-000"));
+        assert!(is_valid_research_id("research-abc-123"));
+    }
+
+    #[test]
+    fn invalid_research_id_rejected() {
+        assert!(!is_valid_research_id("../../etc/passwd"));
+        assert!(!is_valid_research_id("research-ABC"));
+        assert!(!is_valid_research_id("research-"));
+        assert!(!is_valid_research_id("abc"));
+        assert!(!is_valid_research_id("research-..-.."));
+    }
+
+    #[test]
+    fn reuse_steps_skip_research_and_inject_report() {
+        let writing = writing_manifest();
+        let steps = build_reuse_steps(
+            "写一篇SOD推文",
+            &writing,
+            "/fake/research-20260831-150000-000/report.md",
+            "# 摘要内容",
+        );
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].skill, "content-writing");
+        // 不含任何研究步骤 → 输出中不会出现 research 步骤事件
+        assert!(steps.iter().all(|s| !s.skill.ends_with("-research") && s.skill != "report-generator"));
+        assert!(steps[0].prompt.contains("/fake/research-20260831-150000-000/report.md"));
+        assert!(steps[0].prompt.contains("# 摘要内容"));
+        assert!(steps[0].prompt.contains("写一篇SOD推文"));
+    }
 }
