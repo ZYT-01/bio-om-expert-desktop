@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod validation;
+
 fn base_output_dir() -> PathBuf {
     let base = dirs_next().unwrap_or_else(|| PathBuf::from("/tmp"));
     base.join(".bio-om-expert").join("output")
@@ -662,6 +664,18 @@ async fn run_pipeline(
                 "step": global_step, "total": total_steps,
                 "name": format!("✓ {} 完成", step.display),
             }).to_string());
+        }
+
+        // T2: 文件集校验 — 退出码成功但产出缺失同样判定失败（claude -p 空输出返回 0 的假成功）
+        let missing_files = if all_success {
+            validation::validate_output_files(&output_dir, &steps_for_thread)
+        } else {
+            Vec::new()
+        };
+        if all_success && !missing_files.is_empty() {
+            all_success = false;
+            let _ = app_handle.emit("skill-error",
+                format!("产出文件校验失败，缺少: {}", missing_files.join("、")));
         }
 
         let status_str = if all_success { "done" } else { "error" };
