@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod validation;
+mod research_store;
 
 fn base_output_dir() -> PathBuf {
     let base = dirs_next().unwrap_or_else(|| PathBuf::from("/tmp"));
